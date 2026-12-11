@@ -142,6 +142,10 @@
                         }
                     }
                 },
+                "suppressed": {
+                    "type": "integer",
+                    "description": "Number of alerts suppressed by a limit threshold since the previous alert"
+                },
                 "target": {
                     "type": "object",
                     "additionalProperties": false,

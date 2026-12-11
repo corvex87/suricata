@@ -1925,6 +1925,10 @@ detect:
     # Settings for per thread threshold cache.
     cache:
       #max-entries: 256
+    # Report the number of alerts suppressed by a "limit" threshold in the
+    # next alert of the rule, as "suppressed" in the EVE alert record. When
+    # enabled, "limit" does not use the per thread threshold cache.
+    #count-suppressed: no
 
   profiling:
     # Log the rules that made it past the prefilter stage, per packet

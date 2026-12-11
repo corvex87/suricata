@@ -408,6 +408,7 @@ static inline PacketAlert PacketAlertSet(DetectEngineThreadCtx *det_ctx, const S
     pa.action = s->action;
     pa.s = (Signature *)s;
     pa.flags = alert_flags;
+    pa.suppressed = 0;
     /* Set tx_id if the frame has it */
     pa.tx_id = tx_id;
     pa.sub_state = sub_state;

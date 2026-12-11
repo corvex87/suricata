@@ -96,6 +96,7 @@ uint64_t ThresholdGetBitmapAllocFail(void)
 
 struct Thresholds {
     THashTableContext *thash;
+    bool count_suppressed; /**< report alerts suppressed by limit in the next alert */
 } ctx;
 
 static int ThresholdsInit(struct Thresholds *t);
@@ -173,6 +174,7 @@ typedef struct ThresholdEntry_ {
                                  its not "seconds", that define the time interval */
     uint32_t seconds;       /**< Event seconds */
     uint32_t current_count; /**< Var for count control */
+    uint32_t suppressed;    /**< Alerts suppressed since the last alert (for limit) */
 
     union {
         struct {
@@ -345,7 +347,10 @@ static bool ThresholdEntryCompare(void *a, void *b)
 static bool ThresholdEntryExpire(void *data, const SCTime_t ts)
 {
     const ThresholdEntry *e = data;
-    const SCTime_t entry = SCTIME_ADD_SECS(e->tv1, e->seconds);
+    /* keep an entry with unreported suppressed alerts for one more window,
+     * so the next alert can report them */
+    const uint64_t seconds = e->suppressed ? (uint64_t)e->seconds * 2 : e->seconds;
+    const SCTime_t entry = SCTIME_ADD_SECS(e->tv1, seconds);
     if (SCTIME_CMP_LTE(ts, entry)) {
         return false;
     }
@@ -381,6 +386,10 @@ static int ThresholdsInit(struct Thresholds *t)
         }
         hashsize = (uint32_t)value;
     }
+
+    int count_suppressed = 0;
+    (void)SCConfGetBool("detect.thresholds.count-suppressed", &count_suppressed);
+    t->count_suppressed = count_suppressed != 0;
 
     t->thash = THashInit("thresholds", sizeof(ThresholdEntry), ThresholdEntrySet,
             ThresholdEntryFree, ThresholdEntryHash, ThresholdEntryCompare, ThresholdEntryExpire,
@@ -1020,6 +1029,10 @@ static int ThresholdCheckUpdate(const DetectEngineCtx *de_ctx, DetectEngineThrea
     int ret = 0;
     const SCTime_t packet_time = p->ts;
     const SCTime_t entry = SCTIME_ADD_SECS(te->tv1, td->seconds);
+    if (unlikely(te->suppressed != 0 && td->type != TYPE_LIMIT)) {
+        /* left by a limit threshold this rule had before a rule reload */
+        te->suppressed = 0;
+    }
     switch (td->type) {
         case TYPE_LIMIT:
             SCLogDebug("limit");
@@ -1032,12 +1045,20 @@ static int ThresholdCheckUpdate(const DetectEngineCtx *de_ctx, DetectEngineThrea
                 } else {
                     ret = 2;
 
-                    if (PacketIsIPv4(p)) {
+                    if (ctx.count_suppressed) {
+                        /* count here: the thread cache would hide the
+                         * suppressed alerts from this entry */
+                        if (te->suppressed < UINT32_MAX) {
+                            te->suppressed++;
+                        }
+                    } else if (PacketIsIPv4(p)) {
                         SetupCache(det_ctx, p, td->track, (int8_t)ret, sid, gid, rev, entry);
                     }
                 }
             } else {
                 /* entry expired, reset */
+                pa->suppressed = te->suppressed;
+                te->suppressed = 0;
                 te->tv1 = p->ts;
                 te->current_count = 1;
                 ret = 1;
@@ -1293,7 +1314,8 @@ int PacketAlertThreshold(const DetectEngineCtx *de_ctx, DetectEngineThreadCtx *d
     if (td->type == TYPE_SUPPRESS) {
         ret = ThresholdHandlePacketSuppress(p, td, s->id, s->gid);
     } else if (td->track == TRACK_SRC) {
-        if (PacketIsIPv4(p) && (td->type == TYPE_LIMIT || td->type == TYPE_BOTH)) {
+        if (PacketIsIPv4(p) &&
+                (td->type == TYPE_BOTH || (td->type == TYPE_LIMIT && !ctx.count_suppressed))) {
             int cache_ret = CheckCache(det_ctx, p, td->track, s->id, s->gid, s->rev);
             if (cache_ret >= 0) {
                 SCReturnInt(cache_ret);
@@ -1302,7 +1324,8 @@ int PacketAlertThreshold(const DetectEngineCtx *de_ctx, DetectEngineThreadCtx *d
 
         ret = ThresholdGetFromHash(de_ctx, det_ctx, &ctx, p, s, td, pa);
     } else if (td->track == TRACK_DST) {
-        if (PacketIsIPv4(p) && (td->type == TYPE_LIMIT || td->type == TYPE_BOTH)) {
+        if (PacketIsIPv4(p) &&
+                (td->type == TYPE_BOTH || (td->type == TYPE_LIMIT && !ctx.count_suppressed))) {
             int cache_ret = CheckCache(det_ctx, p, td->track, s->id, s->gid, s->rev);
             if (cache_ret >= 0) {
                 SCReturnInt(cache_ret);

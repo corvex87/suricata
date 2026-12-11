@@ -251,6 +251,10 @@ void AlertJsonHeader(const Packet *p, const PacketAlert *pa, SCJsonBuilder *js, 
         SCJbSetUint(js, "tenant_id", p->tenant_id);
     }
 
+    if (pa->suppressed > 0) {
+        SCJbSetUint(js, "suppressed", pa->suppressed);
+    }
+
     if (addr && pa->s->flags & SIG_FLAG_HAS_TARGET) {
         AlertJsonSourceTarget(p, pa, js, addr);
     }
