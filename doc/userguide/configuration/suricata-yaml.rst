@@ -790,9 +790,23 @@ Thresholding uses a central hash table for tracking thresholds of the types: by_
     thresholds:
       hash-size: 16384
       memcap: 16mb
+      count-suppressed: no
 
 ``detect.thresholds.hash-size`` controls the number of hash rows in the hash table.
 ``detect.thresholds.memcap`` controls how much memory can be used for the hash table and the data stored in it.
+
+``detect.thresholds.count-suppressed`` makes the ``limit`` type count the
+alerts it suppresses. The count is reported as ``alert.suppressed`` in the
+next alert of the same rule and tracker, and in the ``drop`` record of that
+packet if it logs the alert. The field is left out when the count is zero.
+
+The count is kept for one more period after the one it was counted in, and
+is lost if no alert follows in that time. With ``track by_flow`` it is kept
+until the flow ends or the rules are reloaded instead. The count is also
+lost if the threshold entry is removed because ``detect.thresholds.memcap``
+is reached, or if the alert that would report it is discarded because the
+packet already holds ``packet-alert-max`` alerts. When enabled, ``limit``
+does not use the per thread threshold cache.
 
 .. _pattern-matcher-settings:
 
