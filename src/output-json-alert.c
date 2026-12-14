@@ -63,6 +63,8 @@
 
 #include "util-print.h"
 #include "util-buffer.h"
+#include "util-hash.h"
+#include "util-hash-lookup3.h"
 #include "util-reference-config.h"
 #include "util-validate.h"
 
@@ -107,6 +109,10 @@ typedef struct AlertJsonOutputCtx_ {
     HttpXFFCfg *xff_cfg;
     HttpXFFCfg *parent_xff_cfg;
     OutputJsonCtx *eve_ctx;
+    /** text of the rules with a limit threshold, for the counts of the
+     *  alerts they suppressed */
+    HashTable *suppressed_rules;
+    SCMutex suppressed_rules_m;
 } AlertJsonOutputCtx;
 
 typedef struct JsonAlertLogThread_ {
@@ -937,6 +943,133 @@ static int AlertJsonDecoderEvent(ThreadVars *tv, JsonAlertLogThread *aft, const 
     return TM_ECODE_OK;
 }
 
+/**
+ * Text of a rule with a limit threshold, kept for the counts of the alerts
+ * it suppressed. Such a count has no packet alert to take the rule from,
+ * and the rule cannot be looked up in the detection engine from a packet
+ * thread: that needs the lock of the engines, which a rule reload holds
+ * while it waits for the packet threads.
+ */
+typedef struct AlertJsonSuppressedRule_ {
+    uint32_t gid;
+    uint32_t sid;
+    uint32_t rev;
+    uint32_t tenant_id;
+    char *msg;
+    char *class_msg;
+    int prio;
+} AlertJsonSuppressedRule;
+
+static uint32_t AlertJsonSuppressedRuleHash(HashTable *ht, void *data, uint16_t len)
+{
+    const AlertJsonSuppressedRule *r = data;
+    const uint32_t key[4] = { r->gid, r->sid, r->rev, r->tenant_id };
+    return hashword(key, 4, 0) % ht->array_size;
+}
+
+static char AlertJsonSuppressedRuleCompare(void *a, uint16_t a_len, void *b, uint16_t b_len)
+{
+    const AlertJsonSuppressedRule *ra = a;
+    const AlertJsonSuppressedRule *rb = b;
+    return ra->gid == rb->gid && ra->sid == rb->sid && ra->rev == rb->rev &&
+           ra->tenant_id == rb->tenant_id;
+}
+
+static void AlertJsonSuppressedRuleFree(void *data)
+{
+    AlertJsonSuppressedRule *r = data;
+    SCFree(r->msg);
+    SCFree(r->class_msg);
+    SCFree(r);
+}
+
+/** \brief Keep a copy of a string of a rule, if it is not kept already */
+static void AlertJsonSuppressedRuleSetString(char **dst, const char *src)
+{
+    if (*dst != NULL && src != NULL && strcmp(*dst, src) == 0) {
+        return;
+    }
+    SCFree(*dst);
+    *dst = src != NULL ? SCStrdup(src) : NULL;
+}
+
+static bool AlertJsonSuppressedRuleHasLimit(const Signature *s)
+{
+    const SigMatchData *smd = NULL;
+    if (s->sm_arrays[DETECT_SM_LIST_THRESHOLD] == NULL) {
+        return false;
+    }
+    do {
+        const DetectThresholdData *td = SigGetThresholdTypeIter(s, &smd, DETECT_SM_LIST_THRESHOLD);
+        if (td != NULL && td->type == TYPE_LIMIT) {
+            return true;
+        }
+    } while (smd != NULL);
+    return false;
+}
+
+/**
+ * \brief Keep the text of the rules with a limit threshold that alerted
+ *
+ * An alert of a rule is logged before a count of the alerts it suppressed,
+ * so the text is there when the count needs it.
+ */
+static void AlertJsonSuppressedRules(AlertJsonOutputCtx *json_output_ctx, const Packet *p)
+{
+    if (json_output_ctx->suppressed_rules == NULL) {
+        return;
+    }
+    for (int i = 0; i < p->alerts.cnt; i++) {
+        const Signature *s = p->alerts.alerts[i].s;
+        if (s == NULL || (p->alerts.alerts[i].action & ACTION_ALERT) == 0 ||
+                !AlertJsonSuppressedRuleHasLimit(s)) {
+            continue;
+        }
+        AlertJsonSuppressedRule lookup = {
+            .gid = s->gid, .sid = s->id, .rev = s->rev, .tenant_id = p->tenant_id
+        };
+
+        SCMutexLock(&json_output_ctx->suppressed_rules_m);
+        AlertJsonSuppressedRule *r = HashTableLookup(json_output_ctx->suppressed_rules, &lookup, 0);
+        if (r == NULL) {
+            r = SCCalloc(1, sizeof(*r));
+            if (r != NULL) {
+                *r = lookup;
+                if (HashTableAdd(json_output_ctx->suppressed_rules, r, 0) != 0) {
+                    SCFree(r);
+                    r = NULL;
+                }
+            }
+        }
+        if (r != NULL) {
+            /* a rule reload can change the text */
+            AlertJsonSuppressedRuleSetString(&r->msg, s->msg);
+            AlertJsonSuppressedRuleSetString(&r->class_msg, s->class_msg);
+            r->prio = s->prio;
+        }
+        SCMutexUnlock(&json_output_ctx->suppressed_rules_m);
+    }
+}
+
+/** \brief Add the text of the rule to a count of suppressed alerts */
+static void AlertJsonSuppressedRuleLog(
+        SCJsonBuilder *js, AlertJsonOutputCtx *json_output_ctx, const ThresholdSuppressed *sup)
+{
+    AlertJsonSuppressedRule lookup = {
+        .gid = sup->gid, .sid = sup->sid, .rev = sup->rev, .tenant_id = sup->tenant_id
+    };
+
+    SCMutexLock(&json_output_ctx->suppressed_rules_m);
+    const AlertJsonSuppressedRule *r =
+            HashTableLookup(json_output_ctx->suppressed_rules, &lookup, 0);
+    if (r != NULL) {
+        SCJbSetString(js, "signature", r->msg ? r->msg : "");
+        SCJbSetString(js, "category", r->class_msg ? r->class_msg : "");
+        SCJbSetUint(js, "severity", r->prio);
+    }
+    SCMutexUnlock(&json_output_ctx->suppressed_rules_m);
+}
+
 static void AlertJsonSuppressedAddr(
         SCJsonBuilder *js, const char *key, const Address *a, const OutputJsonCommonSettings *cfg)
 {
@@ -997,6 +1130,7 @@ static void AlertJsonSuppressed(ThreadVars *tv, JsonAlertLogThread *aft, uint32_
         SCJbSetUint(jb, "gid", sup.gid);
         SCJbSetUint(jb, "signature_id", sup.sid);
         SCJbSetUint(jb, "rev", sup.rev);
+        AlertJsonSuppressedRuleLog(jb, aft->json_output_ctx, &sup);
         if (sup.tenant_id > 0) {
             SCJbSetUint(jb, "tenant_id", sup.tenant_id);
         }
@@ -1020,8 +1154,11 @@ static int JsonAlertLogger(ThreadVars *tv, void *thread_data, const Packet *p)
 {
     JsonAlertLogThread *aft = thread_data;
 
-    if (unlikely(AlertJsonSuppressedPending(aft))) {
-        AlertJsonSuppressed(tv, aft, SUPPRESSED_LOG_MAX);
+    if (aft->json_output_ctx->flags & LOG_JSON_SUPPRESSED) {
+        AlertJsonSuppressedRules(aft->json_output_ctx, p);
+        if (unlikely(ThresholdSuppressedPending())) {
+            AlertJsonSuppressed(tv, aft, SUPPRESSED_LOG_MAX);
+        }
     }
 
     if (PacketIsIPv4(p) || PacketIsIPv6(p)) {
@@ -1107,6 +1244,8 @@ static void JsonAlertLogDeInitCtxSub(OutputCtx *output_ctx)
     if (json_output_ctx != NULL) {
         if (json_output_ctx->flags & LOG_JSON_SUPPRESSED) {
             ThresholdSuppressedDisable();
+            HashTableFree(json_output_ctx->suppressed_rules);
+            SCMutexDestroy(&json_output_ctx->suppressed_rules_m);
         }
         HttpXFFCfg *xff_cfg = json_output_ctx->xff_cfg;
         if (xff_cfg != NULL) {
@@ -1256,6 +1395,10 @@ static OutputInitResult JsonAlertLogInitCtxSub(SCConfNode *conf, OutputCtx *pare
     }
     if (ThresholdSuppressedEnable()) {
         json_output_ctx->flags |= LOG_JSON_SUPPRESSED;
+        /* without the table the counts are logged without the text of the rule */
+        json_output_ctx->suppressed_rules = HashTableInit(256, AlertJsonSuppressedRuleHash,
+                AlertJsonSuppressedRuleCompare, AlertJsonSuppressedRuleFree);
+        SCMutexInit(&json_output_ctx->suppressed_rules_m, NULL);
     }
 
     output_ctx->data = json_output_ctx;
