@@ -1658,6 +1658,396 @@ static int DetectThresholdTestSig14(void)
     PASS;
 }
 
+/**
+ * \test The alerts suppressed by a limit threshold are counted, and the count
+ *       is passed on when the next match ends the period.
+ */
+static int DetectThresholdTestSuppressed01(void)
+{
+    DetectEngineThreadCtx *det_ctx;
+    ThresholdSuppressed ts;
+    int alerts = 0;
+
+    SCStorageCleanup();
+    SCStorageInit();
+    ThresholdInit();
+    SCStorageFinalize();
+
+    /* not enabled by default, and for one logger only */
+    FAIL_IF(ThresholdSuppressedEnable());
+    SCConfSetFinal("detect.thresholds.count-suppressed", "yes");
+    FAIL_IF_NOT(ThresholdSuppressedEnable());
+    FAIL_IF(ThresholdSuppressedEnable());
+
+    ThreadVars *tv = ThreadVarsAlloc();
+    FAIL_IF_NULL(tv);
+    StatsThreadInit(&tv->stats);
+
+    Packet *p = UTHBuildPacketReal((uint8_t *)"A", 1, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    const SCTime_t start = p->ts;
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any 80 (msg:\"Threshold limit\"; content:\"A\"; "
+            "threshold: type limit, track by_rule, count 2, seconds 60; sid:10; rev:3;)");
+    FAIL_IF_NULL(s);
+
+    SigGroupBuild(de_ctx);
+    DetectEngineThreadCtxInit(tv, (void *)de_ctx, (void *)&det_ctx);
+
+    /* 5 matches: 2 alerts, 3 suppressed */
+    for (int i = 0; i < 5; i++) {
+        SigMatchSignatures(tv, de_ctx, det_ctx, p);
+        alerts += PacketAlertCheck(p, 10);
+    }
+    FAIL_IF(alerts != 2);
+    /* the period is still open */
+    FAIL_IF(ThresholdSuppressedPending());
+
+    TimeSetIncrementTime(70);
+    p->ts = TimeGet();
+    SigMatchSignatures(tv, de_ctx, det_ctx, p);
+    FAIL_IF(PacketAlertCheck(p, 10) != 1);
+
+    FAIL_IF_NOT(ThresholdSuppressedPending());
+    FAIL_IF_NOT(ThresholdSuppressedGet(&ts));
+    FAIL_IF(ts.sid != 10 || ts.gid != 1 || ts.rev != 3);
+    FAIL_IF(ts.track != TRACK_RULE);
+    FAIL_IF(ts.count != 3);
+    FAIL_IF(SCTIME_CMP_NEQ(ts.since, start));
+    FAIL_IF(ThresholdSuppressedPending());
+    FAIL_IF(ThresholdSuppressedGet(&ts));
+
+    DetectEngineThreadCtxDeinit(tv, (void *)det_ctx);
+    DetectEngineCtxFree(de_ctx);
+
+    UTHFreePackets(&p, 1);
+
+    ThresholdSuppressedDisable();
+    SCConfRemove("detect.thresholds.count-suppressed");
+    SCThreadFreeStorage(tv);
+    SCStorageCleanup();
+    ThresholdDestroy();
+    StatsThreadCleanup(&tv->stats);
+    ThreadVarsFree(tv);
+    PASS;
+}
+
+/**
+ * \test The count of a limit threshold that tracks by_src is passed on with
+ *       the address, when the entry expires. An entry that suppressed
+ *       nothing passes nothing on.
+ */
+static int DetectThresholdTestSuppressed02(void)
+{
+    DetectEngineThreadCtx *det_ctx;
+    ThresholdSuppressed ts;
+    int alerts1 = 0;
+    int alerts2 = 0;
+
+    SCStorageCleanup();
+    SCStorageInit();
+    ThresholdInit();
+    SCStorageFinalize();
+
+    SCConfSetFinal("detect.thresholds.count-suppressed", "yes");
+    FAIL_IF_NOT(ThresholdSuppressedEnable());
+
+    ThreadVars *tv = ThreadVarsAlloc();
+    FAIL_IF_NULL(tv);
+    StatsThreadInit(&tv->stats);
+
+    Packet *p1 = UTHBuildPacketReal((uint8_t *)"A", 1, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p1);
+    Packet *p2 = UTHBuildPacketReal((uint8_t *)"A", 1, IPPROTO_TCP, "3.3.3.3", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p2);
+    const SCTime_t start = p1->ts;
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any 80 (msg:\"Threshold limit\"; content:\"A\"; "
+            "threshold: type limit, track by_src, count 1, seconds 60; sid:10;)");
+    FAIL_IF_NULL(s);
+
+    SigGroupBuild(de_ctx);
+    DetectEngineThreadCtxInit(tv, (void *)de_ctx, (void *)&det_ctx);
+
+    /* first source: 1 alert, 2 suppressed. Second source: 1 alert */
+    for (int i = 0; i < 3; i++) {
+        SigMatchSignatures(tv, de_ctx, det_ctx, p1);
+        alerts1 += PacketAlertCheck(p1, 10);
+    }
+    SigMatchSignatures(tv, de_ctx, det_ctx, p2);
+    alerts2 += PacketAlertCheck(p2, 10);
+    FAIL_IF(alerts1 != 1);
+    FAIL_IF(alerts2 != 1);
+
+    /* nothing expires or is passed on while the period is open */
+    FAIL_IF(ThresholdsExpire(TimeGet()) != 0);
+    FAIL_IF(ThresholdSuppressedPending());
+
+    TimeSetIncrementTime(61);
+    FAIL_IF(ThresholdsExpire(TimeGet()) != 2);
+
+    FAIL_IF_NOT(ThresholdSuppressedGet(&ts));
+    FAIL_IF(ts.sid != 10 || ts.gid != 1 || ts.rev != 0);
+    FAIL_IF(ts.track != TRACK_SRC);
+    FAIL_IF(ts.count != 2);
+    FAIL_IF(SCTIME_CMP_NEQ(ts.since, start));
+    FAIL_IF(ts.addr.family != AF_INET);
+    FAIL_IF(ts.addr.addr_data32[0] != p1->src.addr_data32[0]);
+    FAIL_IF(ThresholdSuppressedPending());
+
+    DetectEngineThreadCtxDeinit(tv, (void *)det_ctx);
+    DetectEngineCtxFree(de_ctx);
+
+    UTHFreePackets(&p1, 1);
+    UTHFreePackets(&p2, 1);
+
+    ThresholdSuppressedDisable();
+    SCConfRemove("detect.thresholds.count-suppressed");
+    SCThreadFreeStorage(tv);
+    SCStorageCleanup();
+    ThresholdDestroy();
+    StatsThreadCleanup(&tv->stats);
+    ThreadVarsFree(tv);
+    PASS;
+}
+
+/**
+ * \test The counts of the periods that are still open are passed on at the
+ *       end of a run. A count is passed on once, and counts that no logger
+ *       took are dropped.
+ */
+static int DetectThresholdTestSuppressed03(void)
+{
+    DetectEngineThreadCtx *det_ctx;
+    ThresholdSuppressed ts;
+    int alerts = 0;
+
+    SCStorageCleanup();
+    SCStorageInit();
+    ThresholdInit();
+    SCStorageFinalize();
+
+    SCConfSetFinal("detect.thresholds.count-suppressed", "yes");
+    FAIL_IF_NOT(ThresholdSuppressedEnable());
+
+    ThreadVars *tv = ThreadVarsAlloc();
+    FAIL_IF_NULL(tv);
+    StatsThreadInit(&tv->stats);
+
+    Packet *p = UTHBuildPacketReal((uint8_t *)"A", 1, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    const SCTime_t start = p->ts;
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any 80 (msg:\"Threshold limit\"; content:\"A\"; "
+            "threshold: type limit, track by_dst, count 1, seconds 60; sid:10;)");
+    FAIL_IF_NULL(s);
+
+    SigGroupBuild(de_ctx);
+    DetectEngineThreadCtxInit(tv, (void *)de_ctx, (void *)&det_ctx);
+
+    /* 1 alert, 3 suppressed */
+    for (int i = 0; i < 4; i++) {
+        SigMatchSignatures(tv, de_ctx, det_ctx, p);
+        alerts += PacketAlertCheck(p, 10);
+    }
+    FAIL_IF(alerts != 1);
+    FAIL_IF(ThresholdSuppressedPending());
+
+    ThresholdSuppressedFlush();
+    FAIL_IF_NOT(ThresholdSuppressedGet(&ts));
+    FAIL_IF(ts.sid != 10);
+    FAIL_IF(ts.track != TRACK_DST);
+    FAIL_IF(ts.count != 3);
+    FAIL_IF(SCTIME_CMP_NEQ(ts.since, start));
+    FAIL_IF(ts.addr.family != AF_INET);
+    FAIL_IF(ts.addr.addr_data32[0] != p->dst.addr_data32[0]);
+
+    /* that count is gone from the entry */
+    ThresholdSuppressedFlush();
+    FAIL_IF(ThresholdSuppressedPending());
+
+    /* 2 more are suppressed in the same period: a count of its own */
+    for (int i = 0; i < 2; i++) {
+        SigMatchSignatures(tv, de_ctx, det_ctx, p);
+        alerts += PacketAlertCheck(p, 10);
+    }
+    FAIL_IF(alerts != 1);
+    TimeSetIncrementTime(61);
+    FAIL_IF(ThresholdsExpire(TimeGet()) != 1);
+    FAIL_IF_NOT(ThresholdSuppressedPending());
+
+    /* the logger goes away without taking it */
+    ThresholdSuppressedDisable();
+    FAIL_IF(ThresholdSuppressedPending());
+    FAIL_IF(ThresholdSuppressedGet(&ts));
+
+    DetectEngineThreadCtxDeinit(tv, (void *)det_ctx);
+    DetectEngineCtxFree(de_ctx);
+
+    UTHFreePackets(&p, 1);
+
+    SCConfRemove("detect.thresholds.count-suppressed");
+    SCThreadFreeStorage(tv);
+    SCStorageCleanup();
+    ThresholdDestroy();
+    StatsThreadCleanup(&tv->stats);
+    ThreadVarsFree(tv);
+    PASS;
+}
+
+/**
+ * \test The count of a limit threshold that tracks by_flow is passed on
+ *       when the flow is freed.
+ */
+static int DetectThresholdTestSuppressed04(void)
+{
+    DetectEngineThreadCtx *det_ctx;
+    ThresholdSuppressed ts;
+    int alerts = 0;
+
+    SCStorageCleanup();
+    SCStorageInit();
+    ThresholdInit();
+    SCStorageFinalize();
+
+    SCConfSetFinal("detect.thresholds.count-suppressed", "yes");
+    FAIL_IF_NOT(ThresholdSuppressedEnable());
+
+    ThreadVars *tv = ThreadVarsAlloc();
+    FAIL_IF_NULL(tv);
+    StatsThreadInit(&tv->stats);
+
+    Packet *p = UTHBuildPacketReal((uint8_t *)"A", 1, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    Flow *f = UTHBuildFlow(AF_INET, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(f);
+    UTHAssignFlow(p, f);
+    p->flowflags |= FLOW_PKT_TOSERVER;
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any 80 (msg:\"Threshold limit\"; content:\"A\"; "
+            "threshold: type limit, track by_flow, count 1, seconds 60; sid:10;)");
+    FAIL_IF_NULL(s);
+
+    SigGroupBuild(de_ctx);
+    DetectEngineThreadCtxInit(tv, (void *)de_ctx, (void *)&det_ctx);
+
+    /* 1 alert, 2 suppressed */
+    for (int i = 0; i < 3; i++) {
+        SigMatchSignatures(tv, de_ctx, det_ctx, p);
+        alerts += PacketAlertCheck(p, 10);
+    }
+    FAIL_IF(alerts != 1);
+    FAIL_IF(ThresholdSuppressedPending());
+
+    DetectEngineThreadCtxDeinit(tv, (void *)det_ctx);
+    DetectEngineCtxFree(de_ctx);
+
+    p->flow = NULL;
+    UTHFreePackets(&p, 1);
+    UTHFreeFlow(f);
+
+    FAIL_IF_NOT(ThresholdSuppressedGet(&ts));
+    FAIL_IF(ts.sid != 10);
+    FAIL_IF(ts.track != TRACK_FLOW);
+    FAIL_IF(ts.count != 2);
+    FAIL_IF(ThresholdSuppressedPending());
+
+    ThresholdSuppressedDisable();
+    SCConfRemove("detect.thresholds.count-suppressed");
+    SCThreadFreeStorage(tv);
+    SCStorageCleanup();
+    ThresholdDestroy();
+    StatsThreadCleanup(&tv->stats);
+    ThreadVarsFree(tv);
+    PASS;
+}
+
+/**
+ * \test Without the setting nothing is counted or passed on.
+ */
+static int DetectThresholdTestSuppressed05(void)
+{
+    DetectEngineThreadCtx *det_ctx;
+    int alerts = 0;
+
+    SCStorageCleanup();
+    SCStorageInit();
+    ThresholdInit();
+    SCStorageFinalize();
+
+    FAIL_IF(ThresholdSuppressedEnable());
+
+    ThreadVars *tv = ThreadVarsAlloc();
+    FAIL_IF_NULL(tv);
+    StatsThreadInit(&tv->stats);
+
+    Packet *p = UTHBuildPacketReal((uint8_t *)"A", 1, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any 80 (msg:\"Threshold limit\"; content:\"A\"; "
+            "threshold: type limit, track by_rule, count 1, seconds 60; sid:10;)");
+    FAIL_IF_NULL(s);
+
+    SigGroupBuild(de_ctx);
+    DetectEngineThreadCtxInit(tv, (void *)de_ctx, (void *)&det_ctx);
+
+    for (int i = 0; i < 3; i++) {
+        SigMatchSignatures(tv, de_ctx, det_ctx, p);
+        alerts += PacketAlertCheck(p, 10);
+    }
+    FAIL_IF(alerts != 1);
+
+    ThresholdSuppressedFlush();
+    FAIL_IF(ThresholdSuppressedPending());
+
+    TimeSetIncrementTime(70);
+    p->ts = TimeGet();
+    SigMatchSignatures(tv, de_ctx, det_ctx, p);
+    FAIL_IF(PacketAlertCheck(p, 10) != 1);
+    FAIL_IF(ThresholdSuppressedPending());
+
+    TimeSetIncrementTime(61);
+    FAIL_IF(ThresholdsExpire(TimeGet()) != 1);
+    FAIL_IF(ThresholdSuppressedPending());
+
+    DetectEngineThreadCtxDeinit(tv, (void *)det_ctx);
+    DetectEngineCtxFree(de_ctx);
+
+    UTHFreePackets(&p, 1);
+
+    SCThreadFreeStorage(tv);
+    SCStorageCleanup();
+    ThresholdDestroy();
+    StatsThreadCleanup(&tv->stats);
+    ThreadVarsFree(tv);
+    PASS;
+}
+
 static void ThresholdRegisterTests(void)
 {
     UtRegisterTest("ThresholdTestParse01", ThresholdTestParse01);
@@ -1683,6 +2073,11 @@ static void ThresholdRegisterTests(void)
     UtRegisterTest("DetectThresholdTestSig12", DetectThresholdTestSig12);
     UtRegisterTest("DetectThresholdTestSig13", DetectThresholdTestSig13);
     UtRegisterTest("DetectThresholdTestSig14", DetectThresholdTestSig14);
+    UtRegisterTest("DetectThresholdTestSuppressed01", DetectThresholdTestSuppressed01);
+    UtRegisterTest("DetectThresholdTestSuppressed02", DetectThresholdTestSuppressed02);
+    UtRegisterTest("DetectThresholdTestSuppressed03", DetectThresholdTestSuppressed03);
+    UtRegisterTest("DetectThresholdTestSuppressed04", DetectThresholdTestSuppressed04);
+    UtRegisterTest("DetectThresholdTestSuppressed05", DetectThresholdTestSuppressed05);
 }
 #endif /* UNITTESTS */
 
