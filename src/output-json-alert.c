@@ -40,6 +40,7 @@
 
 #include "detect-parse.h"
 #include "detect-engine.h"
+#include "detect-engine-threshold.h"
 #include "detect-metadata.h"
 #include "app-layer-parser.h"
 #include "app-layer-htp-xff.h"
@@ -84,6 +85,7 @@
 #define LOG_JSON_WEBSOCKET_PAYLOAD_BASE64 BIT_U16(12)
 #define LOG_JSON_PAYLOAD_LENGTH           BIT_U16(13)
 #define LOG_JSON_REFERENCE                BIT_U16(14)
+#define LOG_JSON_SUPPRESSED               BIT_U16(15) /* logs the alerts suppressed by limit */
 
 #define METADATA_DEFAULTS ( LOG_JSON_FLOW |                        \
             LOG_JSON_APP_LAYER  |                                  \
@@ -94,6 +96,9 @@
             LOG_JSON_WEBSOCKET_PAYLOAD_BASE64)
 
 #define JSON_STREAM_BUFFER_SIZE 4096
+
+/* counts of suppressed alerts to log per packet at most, the rest waits */
+#define SUPPRESSED_LOG_MAX 16
 
 typedef struct AlertJsonOutputCtx_ {
     LogFileCtx* file_ctx;
@@ -932,9 +937,92 @@ static int AlertJsonDecoderEvent(ThreadVars *tv, JsonAlertLogThread *aft, const 
     return TM_ECODE_OK;
 }
 
+static void AlertJsonSuppressedAddr(
+        SCJsonBuilder *js, const char *key, const Address *a, const OutputJsonCommonSettings *cfg)
+{
+    char ip[JSON_ADDR_LEN];
+    if (a->family == AF_INET) {
+        PrintInet(AF_INET, (const void *)a->addr_data32, ip, sizeof(ip));
+    } else if (a->family == AF_INET6) {
+        PrintInetIPv6((const void *)a->addr_data32, ip, sizeof(ip), cfg->compress_ipv6);
+    } else {
+        return;
+    }
+    SCJbSetString(js, key, ip);
+}
+
+/**
+ * \brief Log the alerts that limit thresholds suppressed
+ *
+ * One record per count: an alert record with the rule, the tracked
+ * address if there is one, the number of suppressed alerts and the start
+ * of the period they were counted in. It has no packet, so none of the
+ * fields that come from one, and the time of logging as timestamp: the
+ * packet that leads to the logging can be a pseudo packet without a time.
+ *
+ * \param max number of counts to log at most
+ */
+static void AlertJsonSuppressed(ThreadVars *tv, JsonAlertLogThread *aft, uint32_t max)
+{
+    const OutputJsonCommonSettings *cfg = &aft->json_output_ctx->eve_ctx->cfg;
+    const SCTime_t ts = TimeGet();
+    ThresholdSuppressed sup;
+
+    while (max-- > 0 && ThresholdSuppressedGet(&sup)) {
+        char timebuf[64];
+        SCJsonBuilder *jb = SCJbNewObject();
+        if (unlikely(jb == NULL)) {
+            return;
+        }
+
+        CreateIsoTimeString(ts, timebuf, sizeof(timebuf));
+        SCJbSetString(jb, "timestamp", timebuf);
+        SCJbSetString(jb, "event_type", "alert");
+        switch (sup.track) {
+            case TRACK_SRC:
+                AlertJsonSuppressedAddr(jb, "src_ip", &sup.addr, cfg);
+                break;
+            case TRACK_DST:
+                AlertJsonSuppressedAddr(jb, "dest_ip", &sup.addr, cfg);
+                break;
+            case TRACK_BOTH:
+                /* the pair has no direction: lowest address first */
+                AlertJsonSuppressedAddr(jb, "src_ip", &sup.addr, cfg);
+                AlertJsonSuppressedAddr(jb, "dest_ip", &sup.addr2, cfg);
+                break;
+        }
+        EveAddCommonOptions(cfg, NULL, NULL, jb, LOG_DIR_PACKET);
+
+        SCJbOpenObject(jb, "alert");
+        SCJbSetUint(jb, "gid", sup.gid);
+        SCJbSetUint(jb, "signature_id", sup.sid);
+        SCJbSetUint(jb, "rev", sup.rev);
+        if (sup.tenant_id > 0) {
+            SCJbSetUint(jb, "tenant_id", sup.tenant_id);
+        }
+        SCJbSetUint(jb, "suppressed", sup.count);
+        CreateIsoTimeString(sup.since, timebuf, sizeof(timebuf));
+        SCJbSetString(jb, "suppressed_since", timebuf);
+        SCJbClose(jb);
+
+        OutputJsonBuilderBuffer(tv, NULL, NULL, jb, aft->ctx);
+        SCJbFree(jb);
+    }
+}
+
+/** \brief Check if this logger has counts of suppressed alerts to log */
+static inline bool AlertJsonSuppressedPending(const JsonAlertLogThread *aft)
+{
+    return (aft->json_output_ctx->flags & LOG_JSON_SUPPRESSED) && ThresholdSuppressedPending();
+}
+
 static int JsonAlertLogger(ThreadVars *tv, void *thread_data, const Packet *p)
 {
     JsonAlertLogThread *aft = thread_data;
+
+    if (unlikely(AlertJsonSuppressedPending(aft))) {
+        AlertJsonSuppressed(tv, aft, SUPPRESSED_LOG_MAX);
+    }
 
     if (PacketIsIPv4(p) || PacketIsIPv6(p)) {
         return AlertJson(tv, aft, p);
@@ -946,7 +1034,7 @@ static int JsonAlertLogger(ThreadVars *tv, void *thread_data, const Packet *p)
 
 static bool JsonAlertLogCondition(ThreadVars *tv, void *thread_data, const Packet *p)
 {
-    return (p->alerts.cnt || (p->flags & PKT_HAS_TAG));
+    return (p->alerts.cnt || (p->flags & PKT_HAS_TAG) || AlertJsonSuppressedPending(thread_data));
 }
 
 static TmEcode JsonAlertLogThreadInit(ThreadVars *t, const void *initdata, void **data)
@@ -993,6 +1081,13 @@ static TmEcode JsonAlertLogThreadDeinit(ThreadVars *t, void *data)
         return TM_ECODE_OK;
     }
 
+    if (aft->json_output_ctx->flags & LOG_JSON_SUPPRESSED) {
+        /* no more packets: log the counts of the periods that are still
+         * open as well */
+        ThresholdSuppressedFlush();
+        AlertJsonSuppressed(t, aft, UINT32_MAX);
+    }
+
     MemBufferFree(aft->payload_buffer);
     FreeEveThreadCtx(aft->ctx);
 
@@ -1010,6 +1105,9 @@ static void JsonAlertLogDeInitCtxSub(OutputCtx *output_ctx)
     AlertJsonOutputCtx *json_output_ctx = (AlertJsonOutputCtx *) output_ctx->data;
 
     if (json_output_ctx != NULL) {
+        if (json_output_ctx->flags & LOG_JSON_SUPPRESSED) {
+            ThresholdSuppressedDisable();
+        }
         HttpXFFCfg *xff_cfg = json_output_ctx->xff_cfg;
         if (xff_cfg != NULL) {
             SCFree(xff_cfg);
@@ -1155,6 +1253,9 @@ static OutputInitResult JsonAlertLogInitCtxSub(SCConfNode *conf, OutputCtx *pare
     json_output_ctx->xff_cfg = JsonAlertLogGetXffCfg(conf);
     if (json_output_ctx->xff_cfg == NULL) {
         json_output_ctx->parent_xff_cfg = ajt->xff_cfg;
+    }
+    if (ThresholdSuppressedEnable()) {
+        json_output_ctx->flags |= LOG_JSON_SUPPRESSED;
     }
 
     output_ctx->data = json_output_ctx;
