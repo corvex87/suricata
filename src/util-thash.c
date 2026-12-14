@@ -434,6 +434,23 @@ int THashWalk(THashTableContext *ctx, THashFormatFunc FormatterFunc, THashOutput
     return 0;
 }
 
+/** \brief call a function for all data in the hash
+ *  \param Func called for each data, with the data locked
+ */
+void THashForEach(THashTableContext *ctx, void (*Func)(void *data))
+{
+    for (uint32_t u = 0; u < ctx->config.hash_size; u++) {
+        THashHashRow *hb = &ctx->array[u];
+        HRLOCK_LOCK(hb);
+        for (THashData *h = hb->head; h != NULL; h = h->next) {
+            THashDataLock(h);
+            Func(h->data);
+            THashDataUnlock(h);
+        }
+        HRLOCK_UNLOCK(hb);
+    }
+}
+
 /** \brief expire data from the hash
  *  Walk the hash table and remove data that is exprired according to the
  *  DataExpired callback.
