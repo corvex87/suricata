@@ -96,6 +96,7 @@ uint64_t ThresholdGetBitmapAllocFail(void)
 
 struct Thresholds {
     THashTableContext *thash;
+    bool count_suppressed; /**< count the alerts suppressed by limit, for the logger */
 } ctx;
 
 static int ThresholdsInit(struct Thresholds *t);
@@ -173,6 +174,7 @@ typedef struct ThresholdEntry_ {
                                  its not "seconds", that define the time interval */
     uint32_t seconds;       /**< Event seconds */
     uint32_t current_count; /**< Var for count control */
+    uint32_t suppressed;    /**< Alerts suppressed in this period (for limit) */
 
     union {
         struct {
@@ -259,12 +261,63 @@ static inline void ThresholdDistinctAddPort(ThresholdEntry *te, uint16_t port)
     }
 }
 
+/** Alerts suppressed by limit, waiting for the logger. */
+typedef struct ThresholdSuppressedItem_ {
+    SCThresholdSuppressed data;
+    TAILQ_ENTRY(ThresholdSuppressedItem_) next;
+} ThresholdSuppressedItem;
+
+static TAILQ_HEAD(, ThresholdSuppressedItem_) suppressed_q = TAILQ_HEAD_INITIALIZER(suppressed_q);
+static SCMutex suppressed_m = SCMUTEX_INITIALIZER;
+static SC_ATOMIC_DECL_AND_INIT(uint32_t, suppressed_cnt);
+
+/**
+ * \brief Pass the number of alerts an entry suppressed on to the logger
+ *
+ * The count ends here: the entry starts again at zero.
+ *
+ * \param ptr entry, locked or not reachable by other threads
+ */
+static void ThresholdSuppressedReport(void *ptr)
+{
+    ThresholdEntry *e = ptr;
+    if (e->suppressed == 0) {
+        return;
+    }
+    const uint32_t count = e->suppressed;
+    e->suppressed = 0;
+
+    /* no logger anymore, or no memory: the count is lost */
+    if (!ctx.count_suppressed) {
+        return;
+    }
+    ThresholdSuppressedItem *item = SCCalloc(1, sizeof(*item));
+    if (item == NULL) {
+        return;
+    }
+    item->data.sid = e->key[SID];
+    item->data.gid = e->key[GID];
+    item->data.rev = e->key[REV];
+    item->data.track = e->key[TRACK];
+    item->data.tenant_id = e->key[TENANT];
+    item->data.count = count;
+    item->data.since = e->tv1;
+    item->data.addr = e->addr;
+    item->data.addr2 = e->addr2;
+
+    SCMutexLock(&suppressed_m);
+    TAILQ_INSERT_TAIL(&suppressed_q, item, next);
+    (void)SC_ATOMIC_ADD(suppressed_cnt, 1);
+    SCMutexUnlock(&suppressed_m);
+}
+
 static void ThresholdEntryFree(void *ptr)
 {
     if (ptr == NULL)
         return;
 
     ThresholdEntry *e = ptr;
+    ThresholdSuppressedReport(e);
     if (e->distinct_bitmap_union) {
         const uint32_t bitmap_size = DF_PORT_BITMAP_SIZE;
         /* Decrement bitmap memory from thash memuse */
@@ -402,6 +455,83 @@ static void ThresholdsDestroy(struct Thresholds *t)
 uint32_t ThresholdsExpire(const SCTime_t ts)
 {
     return THashExpire(ctx.thash, ts);
+}
+
+/**
+ * \brief Start counting the alerts that limit thresholds suppress
+ *
+ * For the logger that will log the counts, to call before the threads
+ * start. Without a logger to take them, the counts are not kept.
+ *
+ * \retval true the caller has to log the counts
+ * \retval false counting is not enabled, or another logger has the counts
+ */
+bool SCThresholdSuppressedEnable(void)
+{
+    int enabled = 0;
+    if (ctx.count_suppressed) {
+        return false;
+    }
+    (void)SCConfGetBool("detect.thresholds.count-suppressed", &enabled);
+    ctx.count_suppressed = (enabled != 0);
+    return ctx.count_suppressed;
+}
+
+/**
+ * \brief Stop counting, for the logger of the counts to call when it is done
+ *
+ * Counts that were not logged are dropped.
+ */
+void SCThresholdSuppressedDisable(void)
+{
+    SCThresholdSuppressed sup;
+    ctx.count_suppressed = false;
+    while (SCThresholdSuppressedGet(&sup)) {
+        /* drop */
+    }
+}
+
+/** \brief Check if there are counts of suppressed alerts to log */
+bool SCThresholdSuppressedPending(void)
+{
+    return SC_ATOMIC_GET(suppressed_cnt) != 0;
+}
+
+/**
+ * \brief Get the next count of suppressed alerts to log
+ *
+ * \param sup filled if there is a count
+ *
+ * \retval true sup was filled
+ */
+bool SCThresholdSuppressedGet(SCThresholdSuppressed *sup)
+{
+    SCMutexLock(&suppressed_m);
+    ThresholdSuppressedItem *item = TAILQ_FIRST(&suppressed_q);
+    if (item != NULL) {
+        TAILQ_REMOVE(&suppressed_q, item, next);
+        (void)SC_ATOMIC_SUB(suppressed_cnt, 1);
+    }
+    SCMutexUnlock(&suppressed_m);
+
+    if (item == NULL) {
+        return false;
+    }
+    *sup = item->data;
+    SCFree(item);
+    return true;
+}
+
+/**
+ * \brief Pass on the counts of the periods that are still open
+ *
+ * For the end of a run, when no packets will come to end those periods.
+ */
+void SCThresholdSuppressedFlush(void)
+{
+    if (ctx.count_suppressed) {
+        SCTHashForEach(ctx.thash, ThresholdSuppressedReport);
+    }
 }
 
 #define TC_ADDRESS 0
@@ -805,6 +935,7 @@ static void FlowThresholdEntryListFree(FlowThresholdEntryList *list)
 {
     for (FlowThresholdEntryList *i = list; i != NULL;) {
         FlowThresholdEntryList *next = i->next;
+        ThresholdSuppressedReport(&i->threshold);
         SCFree(i);
         i = next;
     }
@@ -1032,12 +1163,19 @@ static int ThresholdCheckUpdate(const DetectEngineCtx *de_ctx, DetectEngineThrea
                 } else {
                     ret = 2;
 
-                    if (PacketIsIPv4(p)) {
+                    if (ctx.count_suppressed) {
+                        /* count here: the thread cache would hide the
+                         * suppressed alerts from this entry */
+                        if (te->suppressed < UINT32_MAX) {
+                            te->suppressed++;
+                        }
+                    } else if (PacketIsIPv4(p)) {
                         SetupCache(det_ctx, p, td->track, (int8_t)ret, sid, gid, rev, entry);
                     }
                 }
             } else {
                 /* entry expired, reset */
+                ThresholdSuppressedReport(te);
                 te->tv1 = p->ts;
                 te->current_count = 1;
                 ret = 1;

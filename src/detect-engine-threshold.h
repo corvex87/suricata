@@ -34,6 +34,25 @@ void ThresholdDestroy(void);
 
 uint32_t ThresholdsExpire(const SCTime_t ts);
 
+/** Number of alerts a limit threshold suppressed in one period, for logging. */
+typedef struct SCThresholdSuppressed_ {
+    uint32_t sid;
+    uint32_t gid;
+    uint32_t rev;
+    uint32_t tenant_id;
+    uint32_t count; /**< number of suppressed alerts */
+    uint32_t track; /**< TRACK_* value of the threshold */
+    SCTime_t since; /**< start of the period */
+    Address addr;   /**< by_src, by_dst: tracked address. by_both: the lowest */
+    Address addr2;  /**< by_both: the highest address */
+} SCThresholdSuppressed;
+
+bool SCThresholdSuppressedEnable(void);
+void SCThresholdSuppressedDisable(void);
+bool SCThresholdSuppressedPending(void);
+bool SCThresholdSuppressedGet(SCThresholdSuppressed *sup);
+void SCThresholdSuppressedFlush(void);
+
 const DetectThresholdData *SigGetThresholdTypeIter(
         const Signature *, const SigMatchData **, int list);
 int PacketAlertThreshold(const DetectEngineCtx *, DetectEngineThreadCtx *,
