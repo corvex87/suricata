@@ -790,9 +790,25 @@ Thresholding uses a central hash table for tracking thresholds of the types: by_
     thresholds:
       hash-size: 16384
       memcap: 16mb
+      count-suppressed: no
 
 ``detect.thresholds.hash-size`` controls the number of hash rows in the hash table.
 ``detect.thresholds.memcap`` controls how much memory can be used for the hash table and the data stored in it.
+
+``detect.thresholds.count-suppressed`` makes the ``limit`` type count the
+alerts it suppresses. For each period in which alerts were suppressed, the
+count is logged in an EVE alert record of its own, see
+:ref:`eve-format-alert-suppressed`.
+
+A count is logged when its period is over: when the rule matches again
+for the same tracker, or when the threshold is removed from the hash
+table, whichever comes first. With ``track by_flow`` it is logged when the
+flow ends at the latest. When Suricata stops, the counts of the periods
+that are still open are logged.
+
+The counts are logged by the first ``eve-log`` output that has ``alert``
+enabled, and nothing is counted if there is none. When enabled, ``limit``
+does not use the per thread threshold cache.
 
 .. _pattern-matcher-settings:
 

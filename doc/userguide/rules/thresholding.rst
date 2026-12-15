@@ -141,6 +141,11 @@ Example:
 In this example, at most 1 alert is generated per host within a period
 of 3 minutes if "MSIE 6.0" is detected.
 
+The alerts suppressed by ``limit`` can be counted. If
+``detect.thresholds.count-suppressed`` is enabled, the number of alerts
+that were suppressed in a period is logged when the period is over, in an
+EVE alert record of its own. See :ref:`suricata-yaml-thresholds`.
+
 type "both"
 ~~~~~~~~~~~
 

@@ -503,6 +503,56 @@ If pcap log capture is active in `multi` mode, a `capture_file` key will be adde
 with value being the full path of the pcap file where the corresponding packets
 have been extracted.
 
+.. _eve-format-alert-suppressed:
+
+Suppressed alerts
+~~~~~~~~~~~~~~~~~
+
+If ``detect.thresholds.count-suppressed`` is enabled, the alerts suppressed
+by a threshold of type ``limit`` are counted, see
+:ref:`suricata-yaml-thresholds`. For each period in which alerts were
+suppressed, an alert record is logged with:
+
+* ``suppressed``: the number of alerts that were not logged.
+* ``suppressed_since``: the start of the period, which is the time of its
+  first alert.
+
+Such a record is about a period, not about a packet. It has no ports,
+protocol or flow id, and no ``action``. It has ``src_ip`` if the threshold
+tracks ``by_src``, ``dest_ip`` if it tracks ``by_dst`` and both if it
+tracks ``by_both``. The pair of ``by_both`` has no direction: the lowest
+address is logged as ``src_ip``.
+
+The ``timestamp`` is the time the record was logged. Counts are logged
+while a packet is processed, or when Suricata stops. On a network without
+traffic a count waits for the next packet, so the record can be later than
+the end of its period.
+
+The record has the ``gid``, ``signature_id`` and ``rev`` of the rule. The
+``signature``, ``category`` and ``severity`` are those of the last alert
+of the rule that was logged. They are left out if no alert of the rule was
+logged before the count.
+
+Example:
+
+::
+
+  {
+    "timestamp": "2026-12-14T15:10:00.123456+0000",
+    "event_type": "alert",
+    "src_ip": "192.168.1.10",
+    "alert": {
+      "gid": 1,
+      "signature_id": 2231000,
+      "rev": 1,
+      "signature": "SURICATA QUIC failed decrypt",
+      "category": "Generic Protocol Command Decode",
+      "severity": 3,
+      "suppressed": 41,
+      "suppressed_since": "2026-12-14T15:05:00.000321+0000"
+    }
+  }
+
 .. _eve-format-anomaly:
 
 Event type: Anomaly
